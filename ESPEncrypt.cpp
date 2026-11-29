@@ -1,11 +1,24 @@
+/********************************************************
+*   Filipe Ihancis Teixeira (filipeihancist@gmail.com)
+*   Criptografia segura utilizando aceleração hardware
+*   mbedTLS (fork ESP-IDF) seguro sem frag heap
+********************************************************/
+
 #include "ESPEncrypt.h"
 
-/**************************************************************************************************************************************/
 
-ESPEncrypt::ESPEncrypt() {}
+ESPEncrypt::ESPEncrypt() {
+    mbedtls_gcm_init(&gcmCtx);
+    gcmInit = true;
+    keyDirty = true;
+}
 
 ESPEncrypt::ESPEncrypt(const String &AES_KEY_HEX) 
 {
+    mbedtls_gcm_init(&gcmCtx);
+    gcmInit = true;
+    keyDirty = true;
+
     if(!this->setAesKeyHex(AES_KEY_HEX)) {
         Serial.println("[ERROR] INVALID AES KEY");
         // Caso chave seja inválida, inicia com 0s
@@ -13,7 +26,13 @@ ESPEncrypt::ESPEncrypt(const String &AES_KEY_HEX)
     }
 }
 
-ESPEncrypt::~ESPEncrypt() {}        // Destrutor da classe
+ESPEncrypt::~ESPEncrypt() {
+     // Destrutor da classe
+    if (gcmInit) {
+        mbedtls_gcm_free(&gcmCtx);
+        gcmInit = false;
+    }
+}
 
 Preferences prefs;                  // Contador persistente
 
@@ -25,10 +44,42 @@ uint8_t ESPEncrypt::privateCipherKey[KEY_LEN] = {
     0x63,0x64,0x65,0x66
 };
 
+// Inicialização de variáveis
 // Inicia o vetor NONCE (IV)
 uint8_t ESPEncrypt::nonce[NONCE_LEN];
+bool ESPEncrypt::bootCounterLoaded = false;
+uint32_t ESPEncrypt::bootCounter = 0;
+uint32_t ESPEncrypt::sessionCounter = 0;
 
-/**************************************************************************************************************************************/
+
+bool ESPEncrypt::ensureKeyLoaded()
+{
+    if (!gcmInit) {
+        mbedtls_gcm_init(&gcmCtx);  // utiliza o mesmo contexto
+        gcmInit = true;
+        keyDirty = true;
+    }
+
+    if (keyDirty) {
+        // Carrega a chave no acelerador AES
+        // gera tabela GHASH apenas UMA vez por chave
+        int ret = mbedtls_gcm_setkey(
+            &gcmCtx,
+            MBEDTLS_CIPHER_ID_AES,
+            privateCipherKey,
+            KEY_BITS
+        );
+
+        if (ret != ENCRYPT_SUCCESS) {
+            Serial.println("[AES-ERROR] setkey falhou");
+            return false;
+        }
+        keyDirty = false;
+    }
+    return true;
+}
+
+
 void ESPEncrypt::setAesKeyAscii(const String &key)
 {
     // Armazena x0 na chave privada interna AES
@@ -42,51 +93,51 @@ void ESPEncrypt::setAesKeyAscii(const String &key)
 
     // Realiza cópia do conteúdo da chave inserida na variável interna
     memcpy(privateCipherKey, key.c_str(), len);
+
+    keyDirty = true;
 }
-/**************************************************************************************************************************************/
+
+
 bool ESPEncrypt::setAesKeyHex(const String &hexKey)
 {
-    // Cria uma chave aleatória base contendo x0
     memset(privateCipherKey, 0x00, KEY_LEN);
 
-    // Obtém tamanho da chave AES inserida pelo usuário
     int hexLen = hexKey.length();
-
-    // Verifica se o tamanho é par (cada byte = 2 caracteres hex)
     if (hexLen % 2 != 0) {
         Serial.println("[ERROR] INVALID AES KEY");
         return false;
     }
-    // Obtém bytes
+
     int byteLen = hexLen / 2;
 
-    // Valida tamanho da chave inserida
-    if (byteLen != 16 && byteLen != 24 && byteLen != 32)
+    // Evita buffer overflow garantindo compatibilidade com KEY_LEN configurado
+    if (byteLen != KEY_LEN) {
+        Serial.println("[ERROR] AES KEY LENGTH MISMATCH");
         return false;
+    }
 
-    // Converte hexadecimal para bits
     for (int i = 0; i < byteLen; i++)
     {
-        char high = hexKey[2 * i];
-        char low  = hexKey[2 * i + 1];
-        uint8_t highVal, lowVal;
         auto hexToNibble = [](char c) -> int {
             if (c >= '0' && c <= '9') return c - '0';
             if (c >= 'A' && c <= 'F') return c - 'A' + 10;
             if (c >= 'a' && c <= 'f') return c - 'a' + 10;
             return -1;
         };
-        highVal = hexToNibble(high);
-        lowVal  = hexToNibble(low);
+
+        int highVal = hexToNibble(hexKey[2 * i]);
+        int lowVal  = hexToNibble(hexKey[2 * i + 1]);
         if (highVal < 0 || lowVal < 0)
             return false;
 
-        privateCipherKey[i] = (highVal << 4) | lowVal;
+        privateCipherKey[i] = (uint8_t)((highVal << 4) | lowVal);
     }
-    // Chave inserida com sucesso:
+
+    keyDirty = true;
     return true;
 }
-/**************************************************************************************************************************************/
+
+
 void ESPEncrypt::printHex(const char* label, const uint8_t* data, size_t len)
 {
     #if CRYPTO_DEBUG
@@ -99,7 +150,8 @@ void ESPEncrypt::printHex(const char* label, const uint8_t* data, size_t len)
         Serial.println("]");
     #endif
 }
-/**************************************************************************************************************************************/
+
+
 void ESPEncrypt::printNonce()
 {
     // Realiza leitura do buffer interno Nonce (IV)
@@ -108,230 +160,275 @@ void ESPEncrypt::printNonce()
         Serial.print(nonce[i], HEX);
     }
 }
-/**************************************************************************************************************************************/
+
+
+void ESPEncrypt::initBootCounter()
+{   
+    //grava na Flash (NVS) apenas 1 vez por boot
+    if (!bootCounterLoaded) {
+        prefs.begin("crypto", false);
+        bootCounter = prefs.getUInt("boot_ctr", 0) + 1;
+        prefs.putUInt("boot_ctr", bootCounter);
+        prefs.end();
+        sessionCounter = 0;
+        bootCounterLoaded = true;
+    }
+}
+
+
 uint32_t ESPEncrypt::getCounter()
 {
-    // Inicia variável persistente
-    prefs.begin("crypto", false);
-
-    // Obtém conteúdo em int
-    uint32_t c = prefs.getUInt("ctr", 0);
-
-    // Atualiza contador (contador = contador + 1)
-    prefs.putUInt("ctr", c + 1);
-
-    // Fecha variável persistente e retorna valor
-    prefs.end();
-    return c;
+    initBootCounter();
+    return sessionCounter++;
 }
-/**************************************************************************************************************************************/
+
+
 void ESPEncrypt::generateNonce()
 {
-    uint32_t counter = getCounter();    // Obtém contador persistente
-    uint32_t rnd1 = esp_random();       // Obtém dados aleatórios hex
-    uint32_t rnd2 = esp_random();       // Obtém dados aleatórios hex
-    memcpy(&nonce[0],  &counter, 4);    // Armazena bytes no buffer IV
-    memcpy(&nonce[4],  &rnd1, 4);       // Armazena bytes no buffer IV
-    memcpy(&nonce[8],  &rnd2, 4);       // Armazena bytes no buffer IV
+    // Estrutura de 12 bytes sem colisão
+    initBootCounter();
+    uint32_t msgCtr = sessionCounter++;
+    uint32_t rnd    = esp_random(); // Usa TRNG em hardware do ESP32
+
+    // Proteção
+    if (msgCtr == 0xFFFFFFFF) {
+        bootCounterLoaded = false;
+        initBootCounter();
+    }
+
+    memcpy(&nonce[0], &bootCounter, 4);
+    memcpy(&nonce[4], &msgCtr, 4);
+    memcpy(&nonce[8], &rnd, 4);
 }
-/**************************************************************************************************************************************/
+
+
+inline uint32_t ESPEncrypt::readCpuCycles()
+{
+    #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+        return esp_cpu_get_cycle_count();
+    #else
+        return ESP.getCycleCount();
+    #endif
+}
+
+void ESPEncrypt::setMaxOutputSize(size_t maxBytes)
+{
+    this->maxOutputSize = maxBytes;
+}
+
+size_t ESPEncrypt::estimateOutputSize(size_t plainLen, bool isBase64) const
+{
+    size_t binLen = plainLen + NONCE_LEN + TAG_LEN;
+    if (!isBase64) {
+        return binLen;
+    }
+    return ((binLen + 2) / 3) * 4;
+}
+
+bool ESPEncrypt::fitsInLimit(size_t plainLen, bool isBase64) const
+{
+    if (maxOutputSize == 0) return true;
+    return estimateOutputSize(plainLen, isBase64) <= maxOutputSize;
+}
+
+
 int ESPEncrypt::encrypt(const uint8_t *plainText, size_t len, uint8_t *output, size_t *out_len)
 {
-    // Inicia contexto AES-GCM
-    mbedtls_gcm_context ctx;
-    mbedtls_gcm_init(&ctx);
+    if (!ensureKeyLoaded()) {
+        return -1;
+    }
 
-    // Inicia buffer da tag de finalização
+    // Garante leitura única da NVS fora da janela de medição de latência do AES-GCM
+    initBootCounter();
+
+    uint32_t heapBefore = esp_get_free_heap_size();
     uint8_t tag[TAG_LEN];
 
-    // Gera um Nonce IV único com base na variável persistente (contador)
+    int64_t  tStart = esp_timer_get_time(); // inicio medicao (heap)
+    uint32_t cStart = readCpuCycles();
+
     this->generateNonce();
-
-    #if CRYPTO_DEBUG
-        Serial.println("=== AES GCM ENCRYPT (ESP32 STREAM) ===");
-        printHex("PLAINTEXT", plainText, len);
-        printHex("NONCE", nonce, NONCE_LEN);
-    #endif
-
-    // Insere a chave privada do usuário no contexto GCM
-    int ret = mbedtls_gcm_setkey(
-        &ctx,                       // Contexto GCM
-        MBEDTLS_CIPHER_ID_AES,      // Define lgoritmo de criptografia
-        privateCipherKey,           // Chave privada AES
-        KEY_BITS                    // Bits definido da chave (tamanho da chave)
-    );
-
-    // Verifica se conseguiu inserir a chave
-    if (ret != ENCRYPT_SUCCESS) {
-        mbedtls_gcm_free(&ctx);
-        Serial.println("[AES-ERROR] setkey falhou");
-        return -1;
-    }
-
-    // Inicia o stream (fluxo de criptografia)
-    ret = mbedtls_gcm_starts(
-        &ctx,                   // Contexto GCM
-        MBEDTLS_GCM_ENCRYPT,    // Define como criptografia GCM
-        nonce,                  // Nonce (IV) único
-        NONCE_LEN               // Tamanho do IV
-    );
-
-    // Verifica se conseguiu iniciar o processo de criptografia
-    if (ret != ENCRYPT_SUCCESS) {
-        mbedtls_gcm_free(&ctx);
-        Serial.println("[AES-ERROR] starts falhou");
-        return -1;
-    }
-
-    // Inicialmente, copia o Nonce (IV) para o início da saída (seguindo estrutura do payload)
     memcpy(output, nonce, NONCE_LEN);
 
-    // Realiza criptografia em chunks de MAX_DATA bytes cada ------------------------------
-
-    size_t offset = 0;                  // Variável de controle
-    const size_t CHUNK = MAX_DATA;      // Tamanho do chunk por vez
-
-    while (offset < len) {
-
-        // Obtém tamanho do chunk atual:
-        size_t chunk_len = (len - offset > CHUNK) ? CHUNK : (len - offset);
-        size_t out_chunk_len = 0;
-
-        ret = mbedtls_gcm_update(
-            &ctx,                              // Contexto GCM
-            plainText + offset,                // input 
-            chunk_len,                         // tamanho do input
-            output + NONCE_LEN + offset,       // saída
-            chunk_len,                         // tamanho do buffer de saída
-            &out_chunk_len                     // criptografia do chunk
-        );
-
-        // Verifica se realizou update da criptografia em buffer corretamente e verifica se tamanhos são compatíveis
-        if (ret != ENCRYPT_SUCCESS || out_chunk_len != chunk_len) {
-            mbedtls_gcm_free(&ctx);
-            Serial.println("[AES-ERROR] update falhou");
-            return -1;
-        }
-        // Próximo chunk
-        offset += chunk_len;
-    }
-
-    size_t final_len = 0;
-
-    // Finaliza operação de criptografia AES
-    // Finalização gera a tag de autenticação da criptografia
-    ret = mbedtls_gcm_finish(
-        &ctx,                       // Contexto GCM
-        NULL,                       // GCM não gera saída final
-        0,                          // --
-        &final_len,                 // Tamanho da saída (será atualizada)
-        tag,                        // Variável tag (buffer)
-        TAG_LEN                     // Tamanho fixo da tag
+    int ret = mbedtls_gcm_crypt_and_tag(
+        &gcmCtx,
+        MBEDTLS_GCM_ENCRYPT,
+        len,
+        nonce,
+        NONCE_LEN,
+        NULL,
+        0,
+        plainText,
+        output + NONCE_LEN,
+        TAG_LEN,
+        tag
     );
 
-    // Verifica se conseguiu finalizar a criar tag de autenticação
+    uint32_t cEnd = readCpuCycles();
+    int64_t  tEnd = esp_timer_get_time(); // fim medicao
+
     if (ret != ENCRYPT_SUCCESS) {
-        mbedtls_gcm_free(&ctx);
-        Serial.println("[AES-ERROR] finish falhou");
+        Serial.println("[AES-ERROR] crypt_and_tag falhou");
         return -1;
     }
 
-    // Adiciona tag na estrutura do pacote cipher
     memcpy(output + NONCE_LEN + len, tag, TAG_LEN);
-
-    // Tamanho da saída (cipher)
     *out_len = NONCE_LEN + len + TAG_LEN;
 
+    uint32_t heapAfter    = esp_get_free_heap_size();
+    uint32_t minFreeHeap  = esp_get_minimum_free_heap_size();
+    uint32_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+
+    // Atualiza métricas da última criptografia
+    lastStatus.valid            = true;
+    lastStatus.isStringPipeline = false;
+    lastStatus.inputBytes       = len;
+    lastStatus.outputBytes      = *out_len;
+    lastStatus.cryptoLatencyUs  = (uint32_t)(tEnd - tStart);
+    lastStatus.cryptoCycles     = (uint32_t)(cEnd - cStart);
+    lastStatus.throughputKBs    = (lastStatus.cryptoLatencyUs > 0)
+                                    ? ((float)len * 1000000.0f) / (1024.0f * (float)lastStatus.cryptoLatencyUs)
+                                    : 0.0f;
+
+    lastStatus.totalLatencyUs   = lastStatus.cryptoLatencyUs;
+    lastStatus.totalCycles      = lastStatus.cryptoCycles;
+
+    lastStatus.heapBefore       = heapBefore;
+    lastStatus.heapAtPeak       = heapAfter;
+    lastStatus.heapPeakDelta    = (int32_t)heapBefore - (int32_t)heapAfter;
+    lastStatus.heapAfter        = heapAfter;
+    lastStatus.heapAfterDelta   = lastStatus.heapPeakDelta;
+    lastStatus.minFreeHeap      = minFreeHeap;
+    lastStatus.largestFreeBlock = largestBlock;
+    lastStatus.fragmentationPct = (heapAfter > 0)
+                                    ? (100.0f * (1.0f - ((float)largestBlock / (float)heapAfter)))
+                                    : 0.0f;
+
     #if CRYPTO_DEBUG
+        Serial.println("=== AES GCM ENCRYPT (ESP32 HW-ACCEL) ===");
+        printHex("PLAINTEXT", plainText, len);
+        printHex("NONCE", nonce, NONCE_LEN);
         printHex("CIPHERTEXT", output + NONCE_LEN, len);
         printHex("TAG", tag, TAG_LEN);
     #endif
 
-    mbedtls_gcm_free(&ctx);
     return ENCRYPT_SUCCESS;
 }
-/**************************************************************************************************************************************/
+
+
 String ESPEncrypt::encryptString(const String &plainText)
 {   
-    // Obtém tamanho da string plaintext
-    size_t len = plainText.length();
+    lastError = ENC_OK;
 
-    // Aloca memória dinamicamente para os vetores de saída (cipher) e entrada (para os chunks)
-    uint8_t *input = (uint8_t*) malloc(len);
-    uint8_t *encrypted = (uint8_t*) malloc(len + NONCE_LEN + TAG_LEN);
-
-    // Base64 de saída (precisa de ~4/3 do tamanho)
-    size_t b64_size = ((len + NONCE_LEN + TAG_LEN) * 4 / 3) + 16;
-    uint8_t *base64Out = (uint8_t*) malloc(b64_size);
-
-    // Verifica se conseguiu realizar malloc
-    if (!input || !encrypted || !base64Out) {
-        Serial.println("[AES-ERROR] malloc falhou");
-        free(input); free(encrypted); free(base64Out);
+    if (!fitsInLimit(plainText.length(), true))
+    {
+        lastError = ENC_ERR_PAYLOAD_TOO_LARGE;
+        Serial.printf("[AES-ERROR] Saida estimada (%u B) excede limite configurado (%u B)\n",
+                    (unsigned)estimateOutputSize(plainText.length(), true),
+                    (unsigned)maxOutputSize);
         return "";
     }
 
-    // Copia conteúdo do plaintext para buffer de entrada input do passo de cript.
-    memcpy(input, plainText.c_str(), len);
+    // Prepara chave e bootCounter antes da medição do pipeline
+    if (!ensureKeyLoaded()) {
+        return "";
+    }
+    initBootCounter();
 
-    // Tamanho (inicial) dos vetores de saída base64 e cript
+    uint32_t strHeapBefore = esp_get_free_heap_size();
+    int64_t  strTStart     = esp_timer_get_time();
+    uint32_t strCStart     = readCpuCycles();
+
+    size_t len      = plainText.length();
+    size_t enc_max  = len + NONCE_LEN + TAG_LEN;
+    size_t b64_size = ((enc_max + 2) / 3) * 4 + 1;
+
+    uint8_t *encrypted = (uint8_t*) malloc(enc_max);
+    uint8_t *base64Out = (uint8_t*) malloc(b64_size);
+
+    if (!encrypted || !base64Out) {
+        Serial.println("[AES-ERROR] malloc falhou");
+        free(encrypted);
+        free(base64Out);
+        return "";
+    }
+
     size_t enc_len = 0;
     size_t b64_len = 0;
+
+    if (encrypt((const uint8_t*)plainText.c_str(), len, encrypted, &enc_len) != ENCRYPT_SUCCESS) {
+        Serial.println("[AES-ERROR] Falha encrypt()");
+        free(encrypted);
+        free(base64Out);
+        return "";
+    }
+
+    int ret = mbedtls_base64_encode(base64Out, b64_size, &b64_len, encrypted, enc_len);
+    if (ret != ENCRYPT_SUCCESS) {
+        Serial.println("[AES-ERROR] base64 encode falhou");
+        free(encrypted);
+        free(base64Out);
+        return "";
+    }
+
+    base64Out[b64_len] = '\0';
+    String result((const char*)base64Out);
+
+    // Captura o pico real de consumo de RAM (encrypted + base64Out + result alocados)
+    uint32_t heapAtPeak = esp_get_free_heap_size();
+
+    free(encrypted);
+    free(base64Out);
+
+    // leituras para status de memoria
+    uint32_t strCEnd      = readCpuCycles();
+    int64_t  strTEnd      = esp_timer_get_time();
+    uint32_t strHeapAfter = esp_get_free_heap_size();
+    uint32_t minFreeHeap  = esp_get_minimum_free_heap_size();
+    uint32_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+
+    // Complementa a struct com as métricas completas do pipeline (frag etc)
+    lastStatus.isStringPipeline = true;
+    lastStatus.outputBytes      = b64_len;
+    lastStatus.totalLatencyUs   = (uint32_t)(strTEnd - strTStart);
+    lastStatus.totalCycles      = (uint32_t)(strCEnd - strCStart);
+    lastStatus.heapBefore       = strHeapBefore;
+    lastStatus.heapAtPeak       = heapAtPeak;
+    lastStatus.heapPeakDelta    = (int32_t)strHeapBefore - (int32_t)heapAtPeak;
+    lastStatus.heapAfter        = strHeapAfter;
+    lastStatus.heapAfterDelta   = (int32_t)strHeapBefore - (int32_t)strHeapAfter;
+    lastStatus.minFreeHeap      = minFreeHeap;
+    lastStatus.largestFreeBlock = largestBlock;
+    lastStatus.fragmentationPct = (strHeapAfter > 0)
+                                    ? (100.0f * (1.0f - ((float)largestBlock / (float)strHeapAfter)))
+                                    : 0.0f;
 
     #if CRYPTO_DEBUG
         Serial.println("=== INPUT STRING ===");
         Serial.println(plainText);
-    #endif
-
-    // Realiza criptografia AES-GCM da string
-    if (encrypt(input, len, encrypted, &enc_len) != ENCRYPT_SUCCESS) {
-        Serial.println("[AES-ERROR] Falha encrypt()");
-        free(input); free(encrypted); free(base64Out);
-        return "";
-    }
-
-    // Codifica resultado para base64
-    mbedtls_base64_encode(
-        base64Out,              // Buffer de destino
-        b64_size,               // Tamanho do buffer de destino
-        &b64_len,               // Número de bytes a escrever
-        encrypted,              // Buffer de entrada (criptografado hexadecimal)
-        enc_len                 // Tamanho do buffer de entrada
-    );
-
-    // Obtém resultado em formato string/base64
-    String result = String((char*)base64Out).substring(0, b64_len);
-
-    #if CRYPTO_DEBUG
         Serial.println("BASE64:");
         Serial.println(result);
     #endif
 
-    // Libera memória
-    free(input); free(encrypted); free(base64Out);
-
-    // Retorna resultado
     return result;
 }
-/**********************************************************************************************************/
+
+
 String ESPEncrypt::decryptString(const String &cipherText)
 {
-    // Obtém tamanho do cipher (mensagem decodificada)
-    size_t input_len = cipherText.length();
+    if (!ensureKeyLoaded()) {
+        return "";
+    }
 
-    // Calcula tamanho máximo da saída decodificada para não alocar fora de faixa (economiza memória)
+    size_t input_len = cipherText.length();
     size_t decoded_max = (input_len * 3) / 4 + 4;
 
-    // Cria buffer de saída decodificada com tamanho máximo da mensagem decodificada
     uint8_t *decoded = (uint8_t*) malloc(decoded_max);
-
-    // Verifica se realizou malloc corretamente
     if (!decoded) {
         Serial.println("[AES-ERROR] malloc decoded falhou");
         return "";
     }
 
-    // Tamanho da mensagem decodificada (será avaliado através dos chunks)
     size_t decoded_len = 0;
 
     #if CRYPTO_DEBUG
@@ -339,41 +436,27 @@ String ESPEncrypt::decryptString(const String &cipherText)
         Serial.println(cipherText);
     #endif
 
-    // Decodifica base64 
     int ret = mbedtls_base64_decode(
-        decoded,                                    // Buffer de destino
-        decoded_max,                                // Tamanho do buffer de destino (maximo)
-        &decoded_len,                               // Número de bytes escritos (será atualizado)
-        (const uint8_t*)cipherText.c_str(),         // Buffer do cipher (mensagem criptografada)
-        input_len                                   // Tamanho da entrada a ser decodificada
+        decoded,
+        decoded_max,
+        &decoded_len,
+        (const uint8_t*)cipherText.c_str(),
+        input_len
     );
 
-    // Verifica se conseguiu decodificar base64 corretamente
-    if (ret != ENCRYPT_SUCCESS) {
+    if (ret != ENCRYPT_SUCCESS || decoded_len < NONCE_LEN + TAG_LEN) {
         free(decoded);
-        Serial.println("[AES-ERROR] base64 decode falhou");
+        Serial.println("[AES-ERROR] base64 decode ou tamanho invalido");
         return "";
     }
 
-    #if CRYPTO_DEBUG
-        printHex("DECODED PACKET", decoded, decoded_len);
-    #endif
-
-    // Verifica se tamanho é válido
-    if (decoded_len < NONCE_LEN + TAG_LEN) {
-        free(decoded);
-        return "";
-    }
-
-    // Cria varíaveis de controle
     uint8_t *nonce_ptr  = decoded;
     uint8_t *cipher_ptr = decoded + NONCE_LEN;
     size_t cipher_len   = decoded_len - NONCE_LEN - TAG_LEN;
     uint8_t *tag_ptr    = decoded + NONCE_LEN + cipher_len;
 
-    // Cria buffer dinâmico para saída bom base na cipher
-    uint8_t *output = (uint8_t*) malloc(cipher_len);
-
+    // +1 byte para o terminador nulo '\0'
+    uint8_t *output = (uint8_t*) malloc(cipher_len + 1);
     if (!output) {
         free(decoded);
         Serial.println("[AES-ERROR] malloc output falhou");
@@ -386,77 +469,40 @@ String ESPEncrypt::decryptString(const String &cipherText)
         printHex("TAG", tag_ptr, TAG_LEN);
     #endif
 
-    // Cria contexto AES-GCM
-    mbedtls_gcm_context ctx;
-    mbedtls_gcm_init(&ctx);
+    // Decifra E verifica a autenticidade da Tag em tempo constante!
+    // Se a Tag não bater, retorna MBEDTLS_ERR_GCM_AUTH_FAILED e limpa output automaticamente.
+    ret = mbedtls_gcm_auth_decrypt(
+        &gcmCtx,
+        cipher_len,
+        nonce_ptr,
+        NONCE_LEN,
+        NULL,       // AAD
+        0,
+        tag_ptr,
+        TAG_LEN,
+        cipher_ptr,
+        output
+    );
 
-    // Insere chave criptográfica
-    ret = mbedtls_gcm_setkey( &ctx, MBEDTLS_CIPHER_ID_AES, privateCipherKey, KEY_BITS );
-
-    // Verifica se conseguiu inserir chave corretamente
     if (ret != ENCRYPT_SUCCESS) {
-        free(decoded); free(output);
-        mbedtls_gcm_free(&ctx);
-        return "";
-    }
-
-    // Inicia stream/fluxo de criptografia
-    ret = mbedtls_gcm_starts( &ctx, MBEDTLS_GCM_DECRYPT, nonce_ptr, NONCE_LEN );
-
-    // Verifica se conseguiu iniciar corretamente o fluxo/stream
-    if (ret != ENCRYPT_SUCCESS) {
-        free(decoded); free(output);
-        mbedtls_gcm_free(&ctx);
-        return "";
-    }
-
-    // Descriptografia do fluxostream -----------------------------------------
-    size_t offset = 0;
-    const size_t CHUNK = MAX_DATA;
-
-    while (offset < cipher_len) 
-    {
-        size_t chunk_len = (cipher_len - offset > CHUNK) ? CHUNK : (cipher_len - offset);
-        size_t out_chunk_len = 0;
-        ret = mbedtls_gcm_update(&ctx,cipher_ptr + offset,chunk_len,output + offset,chunk_len,&out_chunk_len);
-
-        if (ret != 0 || out_chunk_len != chunk_len) {
-            free(decoded); free(output);
-            mbedtls_gcm_free(&ctx);
-            Serial.println("[AES-ERROR] update decrypt falhou");
-            return "";
-        }
-        offset += chunk_len;
-    }
-
-    // Tamanho final (será obtida no finish)
-    size_t final_len = 0;
-
-    // Finaliza fluxo/stream (realiza autenticação da tag nesse processo)
-    ret = mbedtls_gcm_finish( &ctx, NULL, 0, &final_len, tag_ptr, TAG_LEN );
-    mbedtls_gcm_free(&ctx);
-
-    // Verifica se tag de autenticação é válida
-    if (ret != ENCRYPT_SUCCESS) {
-        free(decoded); free(output);
+        free(decoded);
+        free(output);
         #if CRYPTO_DEBUG
             Serial.println("AUTH FAIL");
         #endif
         return "AUTH_FAIL";
     }
 
+    output[cipher_len] = '\0';
+
     #if CRYPTO_DEBUG
         printHex("PLAINTEXT", output, cipher_len);
     #endif
 
-    // Obtém resultado em string
-    String result = String((char*)output).substring(0, cipher_len);
+    String result((const char*)output);
 
-    // Libera memória alocada
     free(decoded);
     free(output);
-
-    // Retorna resultado
     return result;
 }
 
@@ -464,5 +510,116 @@ String ESPEncrypt::decryptString(const String &cipherText)
 bool ESPEncrypt::validation(const String &plainText, const String &cipherText)
 {   
     // Verifica se uma plaintext contém mesmo conteúdo de uma string criptografada
-    return plainText.equals( this->decryptString(cipherText) );
+    return plainText.equals(this->decryptString(cipherText));
+}
+
+
+bool ESPEncrypt::isHardAccel()
+{
+    #if defined(CONFIG_MBEDTLS_HARDWARE_AES) || defined(MBEDTLS_AES_ALT) || defined(MBEDTLS_GCM_ALT)
+        return true;
+    #else
+        return false;
+    #endif
+}
+
+
+void ESPEncrypt::printConfig()
+{
+    Serial.println("\nESPEncrypt v1.1: Filipe Ihancis");
+    #if defined(CONFIG_MBEDTLS_HARDWARE_AES)
+        Serial.println("CONFIG_MBEDTLS_HARDWARE_AES : ATIVO (Hardware)\n");
+    #else
+        Serial.println("CONFIG_MBEDTLS_HARDWARE_AES : INATIVO (Software-CPU)\n");
+    #endif
+    #if defined(MBEDTLS_AES_ALT)
+        Serial.println("MBEDTLS_AES_ALT             : ATIVO (Driver HW AES)\n");
+    #else
+        Serial.println("MBEDTLS_AES_ALT             : INATIVO\n");
+    #endif
+    #if defined(MBEDTLS_GCM_ALT)
+        Serial.println("MBEDTLS_GCM_ALT             : ATIVO (Driver HW GCM/GHASH)\n");
+    #else
+        Serial.println("MBEDTLS_GCM_ALT             : INATIVO (AES HW + GHASH SW)\n");
+    #endif
+}
+
+void ESPEncrypt::getStatus() const
+{
+    if (!lastStatus.valid) {
+        Serial.println("\n[ESPEncrypt] Nenhuma criptografia executada ainda.");
+        return;
+    }
+
+    char val[32];
+    auto printRow = [&](const char* label, const char* value) {
+        Serial.printf("| %-23s | %-26s |\n", label, value);
+    };
+
+    Serial.println("\n------------------------------------------------------");
+    Serial.println(" ESPENCRYPT: STATUS ULTIMA CIFRAGEM");
+    Serial.println("--------------------------------------------------------");
+
+    snprintf(val, sizeof(val), "AES-%d-GCM (%s)", KEY_BITS, isHardAccel() ? "HW Accel" : "SW");
+    printRow("Motor Criptografico", val);
+
+    printRow("Pipeline", lastStatus.isStringPipeline ? "encryptString (GCM+B64)" : "encrypt (Binario)");
+
+    snprintf(val, sizeof(val), "%u B -> %u B", (unsigned)lastStatus.inputBytes, (unsigned)lastStatus.outputBytes);
+    printRow("Payload (In -> Out)", val);
+
+    Serial.println("-------------------------------------------------------");
+    Serial.println("  DESEMPENHO (CPU/TEMPO)    VALOR                      ");
+    Serial.println("-------------------------------------------------------");
+
+    snprintf(val, sizeof(val), "%lu us (%.3f ms)",
+             (unsigned long)lastStatus.cryptoLatencyUs,
+             lastStatus.cryptoLatencyUs / 1000.0f);
+    printRow("Latencia AES-GCM", val);
+
+    snprintf(val, sizeof(val), "%lu (@%luMHz)",
+             (unsigned long)lastStatus.cryptoCycles,
+             (unsigned long)getCpuFrequencyMhz());
+    printRow("Ciclos CPU (AES-GCM)", val);
+
+    snprintf(val, sizeof(val), "%.2f KB/s", lastStatus.throughputKBs);
+    printRow("Throughput AES-GCM", val);
+
+    if (lastStatus.isStringPipeline) {
+        snprintf(val, sizeof(val), "%lu us (%.3f ms)",
+                 (unsigned long)lastStatus.totalLatencyUs,
+                 lastStatus.totalLatencyUs / 1000.0f);
+        printRow("Latencia Total (+B64)", val);
+
+        snprintf(val, sizeof(val), "%lu ciclos", (unsigned long)lastStatus.totalCycles);
+        printRow("Ciclos CPU (Total)", val);
+    }
+
+    Serial.println("+------------------------------------------------------");
+    Serial.println("  MEMORIA RAM (HEAP)        VALOR                      ");
+    Serial.println("+------------------------------------------------------");
+
+    snprintf(val, sizeof(val), "%lu B", (unsigned long)lastStatus.heapBefore);
+    printRow("Heap Livre (Antes)", val);
+
+    snprintf(val, sizeof(val), "%lu B (%+ld B)",
+             (unsigned long)lastStatus.heapAtPeak,
+             (long)(-lastStatus.heapPeakDelta));
+    printRow("Heap Livre (Pico)", val);
+
+    snprintf(val, sizeof(val), "%lu B (%+ld B)",
+             (unsigned long)lastStatus.heapAfter,
+             (long)(-lastStatus.heapAfterDelta));
+    printRow("Heap Livre (Depois)", val);
+
+    snprintf(val, sizeof(val), "%lu B", (unsigned long)lastStatus.minFreeHeap);
+    printRow("Menor Heap Historico", val);
+
+    snprintf(val, sizeof(val), "%lu B", (unsigned long)lastStatus.largestFreeBlock);
+    printRow("Maior Bloco Contiguo", val);
+
+    snprintf(val, sizeof(val), "%.2f %%", lastStatus.fragmentationPct);
+    printRow("Fragmentacao do Heap", val);
+
+    Serial.println("--------------------------------------------------------");
 }

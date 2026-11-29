@@ -1,14 +1,28 @@
+/********************************************************
+*   Filipe Ihancis Teixeira (filipeihancist@gmail.com)
+*   Criptografia segura utilizando aceleração hardware
+*   mbedTLS (fork ESP-IDF) seguro sem frag heap
+********************************************************/
+
 #ifndef ESPEncrypt_H
 #define ESPEncrypt_H
 
-// Bibliotecas & APIs ******************************************************
 #include <Arduino.h>
 #include <string.h>
 #include "mbedtls/gcm.h"
 #include "mbedtls/base64.h"
+#include "sdkconfig.h"
 #include <Preferences.h>
+#include "esp_timer.h"
+#include "esp_system.h"
+#include "esp_heap_caps.h"
+#include "esp_idf_version.h"
 
-// DEFINIÇÕES PADRÃO ********************************************************
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+    #include "esp_cpu.h"
+#endif
+
+// Definições globais
 #define KEY_LEN             16          // Bytes da chave AES
 #define NONCE_LEN           12          // Bytes do NONCE (IV)
 #define TAG_LEN             16          // Bytes da Tag Auth.
@@ -17,6 +31,43 @@
 #define CRYPTO_DEBUG        0           // Ativa ou não debug interno da biblioteca
 #define ENCRYPT_SUCCESS     0           // Padrão de flag sucesso da espressif
 extern Preferences          prefs;      // Contador persistente ESP32
+
+
+enum EncryptError {
+    ENC_OK = 0,
+    ENC_ERR_KEY_INVALID,
+    ENC_ERR_PAYLOAD_TOO_LARGE,
+    ENC_ERR_MALLOC_FAILED,
+    ENC_ERR_CRYPTO_FAILED,
+    ENC_ERR_BASE64_FAILED
+};
+
+struct CryptoStatus
+{
+    bool     valid            = false;
+    bool     isStringPipeline = false;
+    size_t   inputBytes       = 0;
+    size_t   outputBytes      = 0;
+
+    // Desempenho do núcleo AES-GCM
+    uint32_t cryptoLatencyUs  = 0;
+    uint32_t cryptoCycles     = 0;
+    float    throughputKBs    = 0.0f;
+
+    // Desempenho total
+    uint32_t totalLatencyUs   = 0;
+    uint32_t totalCycles      = 0;
+
+    // Memória RAM (Heap) e fragmentação
+    uint32_t heapBefore       = 0;
+    uint32_t heapAtPeak       = 0;
+    int32_t  heapPeakDelta    = 0;
+    uint32_t heapAfter        = 0;
+    int32_t  heapAfterDelta   = 0;
+    uint32_t minFreeHeap      = 0;
+    uint32_t largestFreeBlock = 0;
+    float    fragmentationPct = 0.0f;
+};
 
 
 /*********************************************************************************
@@ -87,10 +138,79 @@ public:
      */
     void printNonce();
 
+    /**
+     * @brief apenas verifica se há utilização de aceleração em hardware
+     * OBS: checar o doc. datasheet seção 14 ESP32
+     */
+    static bool isHardAccel();
+
+    /**
+     *  @brief printa configuração base 
+     */
+    static void printConfig();
+
+    /**
+     *  @brief imprime na Serial a tabela de métricas da última criptografia
+     */
+    void getStatus() const;
+
+    /**
+     * @brief leitura de status em formato CSV
+     */
+    CryptoStatus getLastStatus() const { return lastStatus; }
+
+    /**
+     *  @brief
+     */
+    void setMaxOutputSize(size_t maxBytes); // 0 = sem limite (padrao)
+
+    /**
+     *  @brief 
+     */
+    size_t estimateOutputSize(size_t plainLen, bool isBase64 = true) const;
+
+    /**
+     *  @brief 
+     */
+    bool fitsInLimit(size_t plainLen, bool isBase64 = true) const;
+
+    /**
+     * @brief
+     */
+    EncryptError getLastError() const { return lastError; }
+
 protected:
 
-    static uint8_t  privateCipherKey[KEY_LEN],      // Variável que armazena a chave privada
-                    nonce[NONCE_LEN];               // Variávek que armazena Nonce/IV único
+    static uint8_t  privateCipherKey[KEY_LEN];      // Variável que armazena a chave privada
+    static uint8_t  nonce[NONCE_LEN];               // Variávek que armazena Nonce/IV único
+    static bool     bootCounterLoaded;              //
+    static uint32_t bootCounter;                    //
+    static uint32_t sessionCounter;                 //
+
+    // flags
+    bool gcmInit    = true;                         //
+    bool keyDirty   = true;                         //
+
+    mbedtls_gcm_context gcmCtx;                     // Contexto aes-gcm reutilizável
+    CryptoStatus lastStatus;                        //
+  
+    size_t maxOutputSize    = 0;                    //
+    EncryptError lastError  = ENC_OK;               //
+    
+    /**
+     *  @brief dps escrevo
+     */
+    bool ensureKeyLoaded();
+
+    /**
+     *  @brief Inicia contador apenas no boot para evitar reinicializacao constatne
+     */
+    static void initBootCounter();
+
+    /**
+     * @brief realiza leitura de ciclos CPU para calculos de status
+     */
+    static inline uint32_t readCpuCycles();
 
     /**
      *  @brief Gera um NONCE (IV) baseado no contador persistente e números aleatórios

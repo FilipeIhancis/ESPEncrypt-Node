@@ -9,7 +9,13 @@
 
 #include <Arduino.h>
 #include <string.h>
-#include "mbedtls/gcm.h"
+#if __has_include("mbedtls/gcm.h")
+  #define ESPENCRYPT_USE_LEGACY_GCM 1
+  #include "mbedtls/gcm.h"
+#else
+  #define ESPENCRYPT_USE_LEGACY_GCM 0
+  #include "psa/crypto.h"
+#endif
 #include "mbedtls/base64.h"
 #include "sdkconfig.h"
 #include <Preferences.h>

@@ -250,19 +250,35 @@ int ESPEncrypt::encrypt(const uint8_t *plainText, size_t len, uint8_t *output, s
     this->generateNonce();
     memcpy(output, nonce, NONCE_LEN);
 
-    int ret = mbedtls_gcm_crypt_and_tag(
-        &gcmCtx,
-        MBEDTLS_GCM_ENCRYPT,
-        len,
-        nonce,
-        NONCE_LEN,
-        NULL,
-        0,
-        plainText,
-        output + NONCE_LEN,
-        TAG_LEN,
-        tag
-    );
+    #if ESPENCRYPT_USE_LEGACY_GCM
+        int ret = mbedtls_gcm_crypt_and_tag(
+            &gcmCtx,
+            MBEDTLS_GCM_ENCRYPT,
+            len,
+            nonce,
+            NONCE_LEN,
+            nullptr,
+            0,
+            plainText,
+            output + NONCE_LEN,
+            TAG_LEN,
+            output + NONCE_LEN + len);
+    #else
+        size_t outBytes = 0;
+        psa_status_t st = psa_aead_encrypt(
+            psaKeyId,
+            PSA_ALG_GCM,
+            nonce,
+            NONCE_LEN,
+            nullptr,
+            0,
+            plainText,
+            len,
+            output + NONCE_LEN,
+            len + TAG_LEN,
+            &outBytes);
+        int ret = (st == PSA_SUCCESS) ? 0 : -1;
+    #endif
 
     uint32_t cEnd = readCpuCycles();
     int64_t  tEnd = esp_timer_get_time(); // fim medicao

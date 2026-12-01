@@ -231,7 +231,6 @@ bool ESPEncrypt::fitsInLimit(size_t plainLen, bool isBase64) const
     return estimateOutputSize(plainLen, isBase64) <= maxOutputSize;
 }
 
-
 int ESPEncrypt::encrypt(const uint8_t *plainText, size_t len, uint8_t *output, size_t *out_len)
 {
     if (!ensureKeyLoaded()) {
@@ -242,7 +241,6 @@ int ESPEncrypt::encrypt(const uint8_t *plainText, size_t len, uint8_t *output, s
     initBootCounter();
 
     uint32_t heapBefore = esp_get_free_heap_size();
-    uint8_t tag[TAG_LEN];
 
     int64_t  tStart = esp_timer_get_time(); // inicio medicao (heap)
     uint32_t cStart = readCpuCycles();
@@ -288,7 +286,7 @@ int ESPEncrypt::encrypt(const uint8_t *plainText, size_t len, uint8_t *output, s
         return -1;
     }
 
-    memcpy(output + NONCE_LEN + len, tag, TAG_LEN);
+    // A Tag já foi gravada diretamente em (output + NONCE_LEN + len)
     *out_len = NONCE_LEN + len + TAG_LEN;
 
     uint32_t heapAfter    = esp_get_free_heap_size();
@@ -325,7 +323,7 @@ int ESPEncrypt::encrypt(const uint8_t *plainText, size_t len, uint8_t *output, s
         printHex("PLAINTEXT", plainText, len);
         printHex("NONCE", nonce, NONCE_LEN);
         printHex("CIPHERTEXT", output + NONCE_LEN, len);
-        printHex("TAG", tag, TAG_LEN);
+        printHex("TAG", output + NONCE_LEN + len, TAG_LEN);
     #endif
 
     return ENCRYPT_SUCCESS;
